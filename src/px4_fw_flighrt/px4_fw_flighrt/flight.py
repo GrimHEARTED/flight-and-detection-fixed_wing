@@ -18,6 +18,8 @@ from px4_msgs.msg import VehicleCommand, OffboardControlMode, VehicleLocalPositi
 
 class PX4Whisperer(Node):
 
+    ARM_TIMEOUT_SEC = 5.0
+
     def __init__(self):
         super().__init__('PX4Whisperer')
 
@@ -94,6 +96,13 @@ class PX4Whisperer(Node):
             callback_group=self.callback_group_subscriber)
 
         self.subscription = self.create_subscription(
+            VehicleStatus,
+            "/fmu/out/vehicle_status",
+            self.subscribe_callback_vehicle_status,
+            qos_profile,
+            callback_group=self.callback_group_subscriber)
+
+        self.subscription = self.create_subscription(
             pt,
             "targets",
             self.subscribe_callback_targets,
@@ -119,6 +128,10 @@ class PX4Whisperer(Node):
         self.offboard_setpoint_counter = 0
         self.state_counter = 0
         self.already_takeoff = False
+        self.vehicle_armed = False
+        self.arm_command_sent = False
+        self.arm_request_time = None
+        self.arm_failed = False
         self.init_yaw = None
         self.search_flag = -1
         self.startpoint = [0.0,0.0,0.0]
@@ -127,11 +140,14 @@ class PX4Whisperer(Node):
 
     def timer_callback(self):
         if self.aircraft_state != "FINISH":
-            self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
+            if not self.already_takeoff:
+                self.check_arming()
+                if self.arm_failed:
+                    return
             if self.init_yaw is not None:
                 #self.get_logger().info('Init yaw: "%f"' % self.init_yaw)
                 self.publish_offboard_control_heartbeat_signal()
-                if self.already_takeoff == False:
+                if self.already_takeoff == False and self.vehicle_armed:
                     self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_TAKEOFF,param1=math.nan,\
                                     param4=math.nan,param5=math.nan,param6=math.nan,param7=math.nan)
                     self.already_takeoff = True
@@ -167,6 +183,29 @@ class PX4Whisperer(Node):
                 
         else:
             self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM,param1=0.0)
+
+    def check_arming(self):
+        '''Send ARM once and wait for PX4 to confirm the ARMED state.'''
+        if self.arm_command_sent:
+            if self.vehicle_armed or self.arm_failed:
+                return
+            elapsed = (self.get_clock().now() - self.arm_request_time).nanoseconds / 1e9
+            if elapsed > self.ARM_TIMEOUT_SEC:
+                self.arm_failed = True
+                self.get_logger().error(
+                    'Arming failed: vehicle was not armed within %.1f s. '
+                    'Aborting takeoff.' % self.ARM_TIMEOUT_SEC)
+            return
+        # Wait for the local position (needed for takeoff) before requesting arming.
+        if self.vehicle_armed or self.init_yaw is None:
+            return
+        self.arm_command_sent = True
+        self.arm_request_time = self.get_clock().now()
+        self.get_logger().info('Sending ARM command, waiting for the vehicle to arm.')
+        self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
+
+    def subscribe_callback_vehicle_status(self, msg):
+        self.vehicle_armed = (msg.arming_state == VehicleStatus.ARMING_STATE_ARMED)
 
     def subscribe_callback_targets(self,msg):
         if self.result_x is None:
